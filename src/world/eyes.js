@@ -1,16 +1,35 @@
 import * as THREE from 'three/webgpu'
 import {
   Fn, attribute, instanceIndex, textureLoad, ivec2, int, varyingProperty, cameraPosition, vec2, vec3, vec4, float,
-  mix, smoothstep, exp, dot, normalize, length, pow, abs, sin, cos, max, cross, sign, acos, atan, hash, texture, fwidth, fract, If, Loop, Break, refract, min,
+  mix, smoothstep, exp, dot, normalize, length, pow, abs, sin, cos, max, cross, sign, acos, atan, hash, texture, fwidth, fract, If, Loop, Break, min,
 } from 'three/tsl'
 import { createIris, IW, IH } from './iris.js'
 import { U, vol, hex, wet, foggy, bump, turn, env } from './shared.js'
 
 const irisTex = createIris()
-// The front of the eye, in eyeball radii: a clear dome over a sunken iris.
-const RIM = 0.5, DOME = 0.517, DOME_Z = 0.683, DISC = 0.487, FLOOR = 0.79, RELIEF = 0.125
-/** Distance from the centre of the eye to its surface, bulging into the cornea at the front. */
-const dome = (z) => mix(float(1), z.mul(DOME_Z).add(float(DOME * DOME).sub(z.mul(z).oneMinus().mul(DOME_Z * DOME_Z)).max(0).sqrt()), smoothstep(Math.cos(RIM * 1.04), Math.cos(RIM * 0.97), z))
+// The front of the eye, in eyeball radii, built like a real one: the white is cut open at the limbus (RIM, radians),
+// the iris is a flat disc set back inside the cut, and the cornea is a separate clear dome with nothing under it but air.
+const RIM = 0.5, DISC = 0.452, TOP = 0.835, FLOOR = 0.785, RELIEF = 0.105
+const DOME_Z = 0.76, DOME = Math.hypot(Math.sin(RIM), Math.cos(RIM) - DOME_Z)
+/** Eyeball with the socket for the iris. uv.x: 0 at the pupil, 1 at the cut, more on the white. */
+function ballGeo(seg, rows) {
+  const rings = [[0, TOP, 0], [DISC / 2, TOP, 0.47], [DISC, TOP, 0.94]]
+  for (let j = 0; j <= rows; j++) { const t = RIM + (Math.PI - RIM) * j / rows; rings.push([Math.sin(t), Math.cos(t), t / RIM]) }
+  return lathe(rings, seg)
+}
+function corneaGeo(seg, rows) {
+  const end = Math.acos((Math.cos(RIM) - DOME_Z) / DOME), rings = []
+  for (let j = 0; j <= rows; j++) { const t = end * j / rows; rings.push([Math.sin(t) * DOME, DOME_Z + Math.cos(t) * DOME, j / rows]) }
+  return lathe(rings, seg)
+}
+function lathe(rings, seg) {
+  const pos = [], uv = [], idx = [], w = seg + 1
+  rings.forEach(([r, z, x]) => { for (let i = 0; i <= seg; i++) { const a = i / seg * Math.PI * 2; pos.push(Math.cos(a) * r, Math.sin(a) * r, z); uv.push(x, i / seg) } })
+  for (let j = 0; j < rings.length - 1; j++) for (let i = 0; i < seg; i++) { const k = j * w + i; idx.push(k, k + w, k + 1, k + 1, k + w, k + w + 1) }
+  const g = new THREE.BufferGeometry()
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setIndex(idx)
+  return g
+}
 const unturn = (v, yaw, pitch) => {
   const cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch)
   const z = v.z.mul(cy).add(v.x.mul(sy))
@@ -58,7 +77,7 @@ function skinGrid(cols, rows) {
 }
 function instanced(geo, n) {
   const g = new THREE.InstancedBufferGeometry()
-  g.index = geo.index; g.setAttribute('position', geo.attributes.position); g.setAttribute('uv', geo.attributes.uv); g.setAttribute('normal', geo.attributes.normal)
+  g.index = geo.index; g.setAttribute('position', geo.attributes.position); g.setAttribute('uv', geo.attributes.uv)
   g.instanceCount = n
   return g
 }
@@ -79,7 +98,9 @@ export class Eyes {
       this.group.add(m); this.parts.push([geo, per])
     }
     add(skinGrid(cols, rows), this.skinMat(D), 1)
-    add(instanced(new THREE.SphereGeometry(1, cols > 100 ? 144 : 52, cols > 100 ? 112 : 40), 1), this.ballMat(D), 1)
+    const fine = cols > 100 ? 2 : 1
+    add(instanced(ballGeo(64 * fine, 26 * fine), 1), this.ballMat(D), 1)
+    add(instanced(corneaGeo(48 * fine, 14 * fine), 1), this.corneaMat(D), 1)
     if (spikes) add(instanced(new THREE.PlaneGeometry(1, 1, 9, 12), spikes), this.spikeMat(D, spikes), spikes)
     if (teeth) add(instanced(new THREE.PlaneGeometry(1, 1, 9, 10), teeth), this.toothMat(D, teeth), teeth)
     this.count = 0
@@ -136,23 +157,20 @@ export class Eyes {
 
   ballMat(D) {
     const m = new THREE.NodeMaterial()
-    const vN = this.v('vec3', 'vBaN'), vW = this.v('vec3', 'vBaW'), vQ = this.v('vec4', 'vBaQ'), vS = this.v('vec4', 'vBaS'), vG = this.v('vec2', 'vBaG')
+    const vN = this.v('vec3', 'vBaN'), vW = this.v('vec3', 'vBaW'), vQ = this.v('vec4', 'vBaQ'), vS = this.v('vec4', 'vBaS'), vG = this.v('vec3', 'vBaG')
     m.positionNode = Fn(() => {
       const i = int(instanceIndex), A = D(i, 0).toVar(), B = D(i, 1).toVar(), C = D(i, 2).toVar()
       const p = attribute('position')
       const n = turn(p, C.x, C.y).toVar()
       const c = turn(vec3(0, 0, mix(-0.36, 0.2, smoothstep(0, 0.6, B.w))), B.x, B.y, B.z)
-      const w = c.add(n.mul(dome(p.z)).mul(0.8)).mul(A.w).add(A.xyz).toVar()
-      vN.assign(n); vW.assign(w); vQ.assign(vec4(p, C.z)); vS.assign(vec4(C.w, B.w, n.x, n.y)); vG.assign(C.xy)
+      const w = c.add(n.mul(0.8)).mul(A.w).add(A.xyz).toVar()
+      vN.assign(n); vW.assign(w); vQ.assign(vec4(p, C.z)); vS.assign(vec4(C.w, B.w, n.x, n.y)); vG.assign(vec3(C.xy, attribute('uv').x))
       return w
     })()
     m.fragmentNode = Fn(() => {
       const V = normalize(cameraPosition.sub(vW)).toVar()
       const q = normalize(vQ.xyz).toVar(), dil = vQ.w
-      const inDome = smoothstep(Math.cos(RIM * 1.1), Math.cos(RIM * 0.92), q.z).toVar()
-      const P = q.mul(dome(q.z)).toVar()
-      const nl = normalize(mix(q, P.sub(vec3(0, 0, DOME_Z)).div(DOME), inDome)).toVar()
-      const N = normalize(turn(nl, vG.x, vG.y)).toVar()
+      const P = vQ.xyz.toVar(), N = normalize(turn(q, vG.x, vG.y)).toVar()
       const th = acos(q.z.clamp(-1, 1)).toVar(), ph = atan(q.y, q.x).toVar()
       const seed = vS.x
       // sclera, bloodshot towards the back
@@ -162,9 +180,9 @@ export class Eyes {
       const sore = smoothstep(0.42, 1.0, th)
       const scl = mix(hex('#e3d3b4'), hex('#b0301f'), sore.mul(0.75).add(n.a.mul(0.12))).toVar()
       scl.assign(mix(scl, hex('#8c0509'), max(v1.mul(0.7), v2).mul(sore.mul(0.75).add(0.25))))
-      // The iris is not painted on: the view ray bends through the cornea and is followed down to the tissue behind it
-      const x = th.div(RIM).toVar()
-      const foot = length(fwidth(q.xy)).div(RIM).toVar()
+      // The iris is not painted on: from the mouth of the socket the view ray is followed down to the tissue
+      const x = vG.z.toVar()
+      const foot = length(fwidth(P.xy)).div(DISC).toVar()
       const lod = foot.mul(IH / 0.75).max(1).log2().sub(0.35).max(0).toVar()
       const pw = mix(0.1, 0.5, dil).toVar(), ph2 = mix(0.74, 0.62, dil).toVar()
       const iris = vec3(0).toVar()
@@ -181,13 +199,12 @@ export class Eyes {
       // surface height: relief of the tissue, a gentle cone, and a rounded lip that drops away into the pupil
       const surf = (uvw, a) => float(FLOOR).add(a.sub(0.42).mul(RELIEF).mul(smoothstep(1.02, 0.86, uvw.z)).mul(smoothstep(-0.02, 0.2, uvw.y))).add(uvw.z.oneMinus().mul(0.045))
         .sub(smoothstep(0.09, 0, uvw.y).pow(2).mul(0.05)).sub(smoothstep(0.005, -0.03, uvw.y).mul(0.5))
-      If(x.lessThan(1.05), () => {
+      If(x.lessThan(0.96), () => {
         const Vl = unturn(V, vG.x, vG.y).toVar()
-        const D = refract(Vl.negate(), nl, float(1 / 1.336)).toVar()
-        D.z.assign(min(D.z, -0.25))
-        const STEPS = 14, top = FLOOR + 0.12, low = FLOOR - 0.2
-        const s0 = max(P.z.sub(top), 0).div(D.z.negate()).toVar(), ds = float(top - low).div(D.z.negate()).div(STEPS).toVar()
-        const at = P.add(D.mul(s0)).toVar()
+        const D = Vl.negate().toVar()
+        D.z.assign(min(D.z, -0.22))
+        const STEPS = 14, ds = float(TOP - FLOOR + 0.2).div(D.z.negate()).div(STEPS).toVar()
+        const at = P.toVar()
         Loop({ start: 0, end: STEPS, type: 'int', condition: '<' }, () => {
           If(at.z.lessThan(rise(unroll(at.xy))), () => { Break() })
           at.addAssign(D.mul(ds))
@@ -220,10 +237,11 @@ export class Eyes {
         iris.assign(tex.rgb.mul(tint).mul(dif.mul(1.75).add(0.2)).mul(side.mul(0.75).add(0.75)))
         const Hl = normalize(L.add(Vl))
         iris.addAssign(vec3(1, 0.8, 0.58).mul(pow(max(dot(In, Hl), 0), 26)).mul(shade2).mul(0.16))
-        iris.mulAssign(smoothstep(1.06, 0.84, w.z).mul(0.94).add(0.06)) // the rim sits in the shadow of the white
+        iris.mulAssign(smoothstep(1.04, 0.86, w.z).mul(0.94).add(0.06)) // the root sits in the shadow of the white
         iris.assign(mix(iris, vec3(0.003, 0, 0.001), max(smoothstep(0.1, -0.005, w.y).pow(1.6), under)))
       })
-      const isIris = smoothstep(1.02, 0.95, x)
+      const isIris = smoothstep(0.955, 0.94, x)
+      scl.mulAssign(mix(vec3(0.1, 0.02, 0.015), vec3(1), smoothstep(0.97, 1.09, x))) // the cut edge, stained dark
       const alb = mix(scl, iris, isIris)
       const front = max(N.z, 0)
       const shade = smoothstep(0.1, 0.85, front.add(vS.w.mul(-0.12))).mul(0.85).add(0.15) // lids shadow the edges
@@ -233,9 +251,42 @@ export class Eyes {
       const H = normalize(V.add(normalize(vec3(-0.42, 0.8, 0.42))))
       const light = mix(vec3(1, 0.98, 0.95), vec3(1.05, 0.5, 0.4), U.foul)
       const col = alb.mul(light).mul(shade).add(iris.mul(isIris).mul(mix(0.12, 0.85, U.foul)).mul(shade)).toVar()
-      col.addAssign(env(Rf).mul(pow(nv.oneMinus(), 5).mul(0.6).add(0.04)).mul(shade))
-      col.addAssign(vec3(1, 0.95, 0.9).mul(pow(max(dot(wetN, H), 0), 520).mul(5).add(pow(max(dot(wetN, H), 0), 50).mul(0.12))))
+      const dry = smoothstep(0.98, 1.1, x) // the shine over the iris belongs to the cornea
+      col.addAssign(env(Rf).mul(pow(nv.oneMinus(), 5).mul(0.6).add(0.04)).mul(shade).mul(dry))
+      col.addAssign(vec3(1, 0.95, 0.9).mul(pow(max(dot(wetN, H), 0), 520).mul(5).add(pow(max(dot(wetN, H), 0), 50).mul(0.12))).mul(dry))
       return vec4(foggy(col, vW.z), 1)
+    })()
+    return m
+  }
+
+  /** Clear glass: it only adds what it reflects, and lets everything behind it through. */
+  corneaMat(D) {
+    const m = new THREE.NodeMaterial()
+    m.transparent = true; m.depthWrite = false
+    m.blending = THREE.CustomBlending; m.blendSrc = THREE.OneFactor; m.blendDst = THREE.OneMinusSrcAlphaFactor
+    const vN = this.v('vec3', 'vCoN'), vW = this.v('vec3', 'vCoW'), vQ = this.v('vec4', 'vCoQ')
+    m.positionNode = Fn(() => {
+      const i = int(instanceIndex), A = D(i, 0).toVar(), B = D(i, 1).toVar(), C = D(i, 2).toVar()
+      const p = attribute('position')
+      const c = turn(vec3(0, 0, mix(-0.36, 0.2, smoothstep(0, 0.6, B.w))), B.x, B.y, B.z)
+      const w = c.add(turn(p, C.x, C.y).mul(0.8)).mul(A.w).add(A.xyz).toVar()
+      vN.assign(turn(p.sub(vec3(0, 0, DOME_Z)).div(DOME), C.x, C.y)); vW.assign(w); vQ.assign(vec4(p, attribute('uv').x))
+      return w
+    })()
+    m.fragmentNode = Fn(() => {
+      const V = normalize(cameraPosition.sub(vW)).toVar(), N = normalize(vN).toVar()
+      const nv = max(dot(N, V), 0).toVar(), edge = nv.oneMinus()
+      const R = N.mul(nv.mul(2)).sub(V)
+      const L = normalize(vec3(-0.42, 0.8, 0.42)), nh = max(dot(bump(N, vQ.xyz.mul(1.1), 0.05), normalize(V.add(L))), 0)
+      const F = pow(edge, 3.2).mul(0.85).add(0.035).toVar()
+      const col = env(R).mul(F).toVar()
+      col.addAssign(vec3(1, 0.95, 0.9).mul(pow(nh, 700).mul(6).add(pow(nh, 60).mul(0.1))))
+      // light that entered on one side gathers in the rim on the other
+      const far = smoothstep(0.1, 0.95, dot(N, L.negate()).mul(0.5).add(0.5))
+      col.addAssign(mix(hex('#ffb26a'), hex('#ff6a30'), U.foul).mul(pow(edge, 2)).mul(far.mul(0.5).add(0.12)))
+      const a = F.mul(0.75).add(0.02).add(pow(edge, 5).mul(0.55)).clamp(0, 1) // thickest, so darkest, at the outline
+      const fade = smoothstep(1, 0.93, vQ.w) // it grows out of the white without a seam
+      return vec4(col.mul(fade), a.mul(fade))
     })()
     return m
   }
