@@ -196,6 +196,7 @@ export default function App() {
       {!film && (
         <div className="ui" ref={ui} data-dark="false">
           <h1>Host</h1>
+          <a className="by" href="https://studio.sudeeptobose.com" target="_blank" rel="noopener">by Sudeepto Bose, Really Tired Studios</a>
           <div className="bar">
             {line === 'host' && <button id="again" onClick={() => bind.current.world?.restart()}>Bleed again</button>}
             {!framed && <button id="film" onClick={record}>Film it</button>}
