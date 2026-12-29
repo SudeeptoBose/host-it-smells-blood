@@ -1,5 +1,7 @@
 :root{color-scheme:only light;--ink:#1d090c;--bone:#f3ddd2}
 *{box-sizing:border-box}
+/* iPhones: pulling down at the top must not reload the page (Safari and Chrome) */
+html{overscroll-behavior-y:none}
 html,body,#root{margin:0;height:100%;overflow:hidden;background:#d9d2ca}
 body{font:400 19px/1.35 Grenze,Georgia,serif;color:var(--ink);-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
 .stage{position:fixed;inset:0;touch-action:none;cursor:none;outline:none}
